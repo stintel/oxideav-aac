@@ -329,6 +329,16 @@ impl StreamDecoder {
         self.pns_frame_seed = enabled;
     }
 
+    /// Enable dual-rate SBR output declared by an out-of-band configuration.
+    ///
+    /// Call before decoding when an `AudioSpecificConfig` declares SBR. This
+    /// one-way latch also upsamples initial access units without SBR fill data,
+    /// keeping their output rate and frame length consistent with later units.
+    /// In-band SBR headers and reconstruction data are still parsed normally.
+    pub fn enable_sbr(&mut self) {
+        self.sbr_active = true;
+    }
+
     /// Install the program configuration of a
     /// `channelConfiguration == 0` stream whose
     /// `program_config_element()` rides *outside* the AAC payload —
@@ -1770,6 +1780,18 @@ mod tests {
         }
         w.write_u32(7, 3); // ID_END
         w.finish()
+    }
+
+    #[test]
+    fn declared_sbr_upsamples_before_the_first_fill_element() {
+        let block = independent_cpe_block((0, 0), (0, 0));
+        let mut decoder = StreamDecoder::new();
+        decoder.enable_sbr();
+        let frame = decoder
+            .decode_raw_data_block(2, 4, 44_100, 2, 1, &block)
+            .unwrap();
+        assert_eq!(frame.sample_rate, 88_200);
+        assert_eq!(frame.pcm.len(), 2048 * frame.channels);
     }
 
     #[test]
