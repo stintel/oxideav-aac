@@ -905,6 +905,14 @@ impl StreamDecoder {
                 }
                 Some((id_aac, slot)) => {
                     let prev = self.sbr_prev_header.get(&slot).copied();
+                    // Reject a CRC prefix extending into the next element before
+                    // the pre-header parser reads the 10-bit CRC and header bit.
+                    if remaining == 1 {
+                        let mut probe = *reader;
+                        if probe.read_u32(4).map_err(|_| Error::UnexpectedEnd)? == 14 {
+                            return Err(Error::UnexpectedEnd);
+                        }
+                    }
                     match ExtensionPayload::parse_with_sbr(reader, remaining, id_aac, fs_sbr, prev)?
                     {
                         ExtensionPayloadOrSbr::Payload(p) => {
@@ -1805,6 +1813,89 @@ mod tests {
             assert_eq!(frame.channels, 2);
             assert!(frame.pcm.iter().all(|&v| v == 0));
         }
+    }
+
+    #[test]
+    fn initial_headerless_sbr_fill_keeps_the_next_element_aligned() {
+        for (bytes, count) in [(&[0xd0, 0xab][..], 1), (&[0xe0, 0, 0xab][..], 2)] {
+            let mut decoder = StreamDecoder::new();
+            let mut reader = BitReader::new(bytes);
+            assert!(
+                decoder
+                    .consume_fill(
+                        &mut reader,
+                        bytes,
+                        count,
+                        48_000,
+                        Some((IdSynEle::Sce, (0, 0)))
+                    )
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(decoder.sbr_active);
+            assert!(decoder.sbr_prev_header.is_empty());
+            assert_eq!(reader.bit_position(), u64::from(count) * 8);
+            assert_eq!(reader.read_u32(8).unwrap(), 0xab);
+        }
+    }
+
+    #[test]
+    fn initial_headerless_sbr_fill_rejects_truncated_declared_payloads() {
+        for (bytes, count) in [
+            (&[0xd0][..], 2),
+            (&[0xe0][..], 1),
+            (&[0xe0, 0][..], 1),
+            (&[0xe0][..], 2),
+            (&[][..], 1),
+        ] {
+            let mut decoder = StreamDecoder::new();
+            let mut reader = BitReader::new(bytes);
+            assert!(
+                decoder
+                    .consume_fill(
+                        &mut reader,
+                        bytes,
+                        count,
+                        48_000,
+                        Some((IdSynEle::Cpe, (1, 0)))
+                    )
+                    .is_err()
+            );
+            assert!(!decoder.sbr_active);
+        }
+    }
+
+    #[test]
+    fn initial_sbr_headers_and_non_sbr_extensions_keep_normal_validation() {
+        let mut decoder = StreamDecoder::new();
+        let mut reader = BitReader::new(&[0xd8]); // Header flag is set, header is truncated.
+        assert!(
+            decoder
+                .consume_fill(
+                    &mut reader,
+                    &[0xd8],
+                    1,
+                    48_000,
+                    Some((IdSynEle::Sce, (0, 0)))
+                )
+                .is_err()
+        );
+        assert!(!decoder.sbr_active);
+        let mut reader = BitReader::new(&[0, 0xab]); // Ordinary non-SBR filler.
+        assert!(
+            decoder
+                .consume_fill(
+                    &mut reader,
+                    &[0, 0xab],
+                    1,
+                    48_000,
+                    Some((IdSynEle::Sce, (0, 0)))
+                )
+                .unwrap()
+                .is_none()
+        );
+        assert!(!decoder.sbr_active);
+        assert_eq!(reader.read_u32(8).unwrap(), 0xab);
     }
 
     #[test]
